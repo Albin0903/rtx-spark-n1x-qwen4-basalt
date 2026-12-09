@@ -1,8 +1,8 @@
 # Qwen4 + Basalt on RTX Spark N1X (Windows ARM64)
 
 Reproducible launch, validation, and measurement helpers for the Basalt
-`v0.7.2-opt` N1X configuration. No model weights, adapters, runtime logs, or
-machine-specific records are included.
+`v0.7.3-n1x` N1X configuration (supersedes `v0.7.2-opt`). No model weights,
+adapters, runtime logs, or machine-specific records are included.
 
 ## Tested platform
 
@@ -12,13 +12,45 @@ machine-specific records are included.
 | OS | Windows 11 ARM64, build `28000.3365` |
 | Driver / CUDA | NVIDIA driver `621.47`; CUDA Toolkit `13.5.37` |
 | Visible system memory | 64 GiB |
-| Engine | Basalt `v0.7.2-opt`, branch `n1x/v072-opt`, source revision `914ad9eb78` |
+| Engine | Basalt `v0.7.3-n1x` local build, branch `n1x/v073-rd`, source base `05f3039c04`; the embedded version string still reports `0.7.2` / `914ad9eb78-dirty` |
+| Local binary SHA-256 | `2624561689818b18df86a3d0cfb4f503336342409d44fe862bc52b25dac0391e` |
 | Primary model artifact | Qwen4-35B-A3B, NVFP4 pack (7/12 release pack) |
 | Report measurement / collection dates | 2026-12-09 / 2026-12-09 |
 
 These are reported local results for this Windows ARM64 system. DGX Spark
 results on Linux ARM64 are a separate platform and do not establish RTX Spark
 Windows support or performance.
+
+## v0.7.3-n1x spot check (2026-12-09)
+
+Counters read from `/metrics` of one running instance on this host
+(`--kv int8 --max-context 131072 --drafter dflash2 --spec 8 --ple-io ram
+--exp gdn_fold=1 --max-running 4 --release-vram-commit
+--conversation-cache-mib 16384`) after 12 requests:
+
+- 212,368 prompt tokens submitted, 179,154 of them (84.4%) served from the
+  prefix cache, 96% on the largest single prompt;
+- 12,811 generated tokens for 108 s of engine time;
+- decode median 132.1 tok/s, max 165.6 tok/s;
+- one 30,884-token prompt produced 9,259 tokens in 64 s at 145.9 tok/s with a
+  0.54 s first-token latency.
+
+One host, one session, no repeat protocol: this is a build sanity check, not a
+comparable score.
+
+## Upstream status (2026-12-09)
+
+- **PR #1985** (open): proposes retiring the `windows-11-arm` CI job and
+  archiving the Windows ARM64 path; the `30ab1c03` port itself stays. We
+  answered with the N1X evidence in `#issuecomment-7555576971`.
+- **PR #2085** (open, ready for review): replaces the copy in
+  `dense_tc_parity.cpp` with `cudaMemcpyAsync`. The `0xff` mismatch
+  (`512 OK / 1024 zero / 1536 zero / 2048 OK`) reproduces through a raw
+  `cudaMemcpy` and disappears with `cudaMemcpyAsync` (`5/5 PASS`), which puts
+  the fault in the test harness rather than in `native_mmvq.cu`.
+- Local-only work not yet proposed upstream: `gdn_fold`, `w8a8_vhead`,
+  `dense_sk`, `moe_tile`, `qsa_prompt_union`, `qsa_topk_part`, and the
+  No-Loan prefill tiling.
 
 ## Four operating profiles
 
