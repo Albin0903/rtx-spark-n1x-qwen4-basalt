@@ -1,0 +1,21 @@
+# Build outputs and local model artifacts
+/build*/
+*.basalt
+*.safetensors
+*.bin
+*.exe
+*.dll
+
+# Local runtime state
+/results/
+*.jsonl
+*.sqlite*
+
+# Python and local configuration
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
