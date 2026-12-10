@@ -1,0 +1,103 @@
+diff --git a/src/program/bench_main.cpp b/src/program/bench_main.cpp
+index 42144d3a13..4da36a6c6e 100644
+--- a/src/program/bench_main.cpp
++++ b/src/program/bench_main.cpp
+@@ -180,12 +180,46 @@ public:
+         return "unknown";
+     }
+     Snap snap(size_t i) const { return i < dev_.size() ? snap_of(dev_[i]) : Snap{}; }
++    /// NVML keys a device by an eight-hex-digit PCI domain, the CUDA runtime prints four ('000F:01:00.0').
++    static std::string wide_domain(const std::string& id) {
++        const size_t colon = id.find(':');
++        if (colon == std::string::npos || colon >= 8) return id;
++        for (size_t i = 0; i < colon; ++i)
++            if (!std::isxdigit((unsigned char) id[i])) return id;
++        return std::string(8 - colon, '0') + id;
++    }
+     /// The card at a PCI bus id (as the CUDA runtime prints it); false when NVML does not know it.
+     bool snap_bus(const std::string& id, Snap& out) const {
+         void* h = nullptr;
+-        if (!ok_ || !bus_ || bus_(id.c_str(), &h) != 0) return false;
+-        out = snap_of(h);
+-        return true;
++        if (!ok_ || !bus_) return false;
++        if (bus_(id.c_str(), &h) == 0) {
++            out = snap_of(h);
++            return true;
++        }
++        // The GB10 on Windows answers 000F:01:00.0 to the runtime and 0000000F:01:00.0 to NVML.
++        const std::string wide = wide_domain(id);
++        if (wide != id && bus_(wide.c_str(), &h) == 0) {
++            out = snap_of(h);
++            return true;
++        }
++        return false;
++    }
++    /// The engine's own card: by bus id, or the only GPU NVML enumerates.
++    ///
++    /// A machine may also expose a non-GPU device (an NPU); it is never mistaken for the card. Two or more GPUs
++    /// keep the strict answer: guessing would attribute one card's numbers to another.
++    bool snap_or_only(const std::string& id, Snap& out) const {
++        if (snap_bus(id, out)) return true;
++        size_t gpus = 0, only = 0;
++        for (size_t i = 0; i < dev_.size(); ++i) {
++            const Snap s = snap_of(dev_[i]);
++            if (s.name.find("NPU") != std::string::npos) continue;
++            ++gpus;
++            only = i;
++        }
++        if (gpus != 1) return false;
++        out = snap_of(dev_[only]);
++        return !out.name.empty();
+     }
+ 
+ private:
+@@ -330,7 +364,8 @@ void usage(const std::string& engine) {
+         "  -o md|json         a markdown table (default), or the full detail as JSON on stdout: per-repetition\n"
+         "                     values, tokens, drafted, accepted, ms/window, verify ms by window width, GPU names,\n"
+         "                     driver, clocks, model, expert tiers, engine arguments, lossy flags\n"
+-        "  --power-label W    the power limit to print, instead of the one read from the GPU\n"
++        "  --power-label W    the power limit to print, instead of the one read from the GPU; an integrated\n"
++        "                     GPU has none of its own, so a --community run on one states the system's limit\n"
+         "  --logs DIR         keep the engine log, the draft log and the quality rows there\n"
+         "  --no-windows       do not ask the engine for the per-window log (no window statistics)\n"
+         "  progress goes to stderr\n"
+@@ -1145,7 +1180,7 @@ int main(int argc, char** argv) {
+         const std::string eng_primary_bus = eng.info.count("gpus") ? eng.info["gpus"].substr(0, eng.info["gpus"].find(',')) : std::string();
+         auto snap_primary = [&]() {
+             Nvml::Snap s;
+-            if (!eng_primary_bus.empty() && nvml.snap_bus(eng_primary_bus, s)) return s;
++            if (!eng_primary_bus.empty() && nvml.snap_or_only(eng_primary_bus, s)) return s;
+             return nvml.snap(0);
+         };
+         for (int run = 1; run <= o.reps && !failed; ++run) {
+@@ -1411,7 +1446,7 @@ int main(int argc, char** argv) {
+     std::string primary_bus;
+     if (info.count("gpus")) primary_bus = info["gpus"].substr(0, info["gpus"].find(','));
+     Nvml::Snap primary;
+-    const bool have_primary = !primary_bus.empty() && nvml.snap_bus(primary_bus, primary);
++    const bool have_primary = !primary_bus.empty() && nvml.snap_or_only(primary_bus, primary);
+     std::string power = "unknown";
+     if (!o.power_label.empty()) {
+         power = o.power_label;
+@@ -1534,13 +1569,16 @@ int main(int argc, char** argv) {
+         const uint64_t ram_b = basalt::platform::total_physical_memory();
+         for (const std::string& id : basalt::program::split_gpu_ids(info.count("gpus") ? info["gpus"] : "")) {
+             Nvml::Snap g;
+-            if (!nvml.snap_bus(id, g) || g.name.empty()) {
++            if (!nvml.snap_or_only(id, g) || g.name.empty()) {
+                 gpu_err = "NVML could not read the GPU at " + id;
+                 break;
+             }
+-            // NVML gives an integrated GPU no memory size and no power limit: its memory is the machine's, and
+-            // its power is the submitter's to state, since the SoC's limit is not the GPU's
+-            const bool integrated = g.vram_gib <= 0;
++            // An integrated GPU's memory is the machine's: NVML reports the host RAM's size for it and no
++            // power limit of its own. Its power is the submitter's to state, since the SoC's limit is not the
++            // GPU's. A card with no memory at all is integrated too.
++            const double ram_gib = (double) ram_b / (double) (1ull << 30);
++            const bool integrated = g.vram_gib <= 0
++                || (g.power_enforced_w <= 0 && ram_gib > 0 && g.vram_gib >= ram_gib * 0.9);
+             if (integrated) {
+                 g.vram_gib = (double) ram_b / (double) (1ull << 30);
+                 g.power_enforced_w = o.power_label.empty() ? -1 : std::atof(o.power_label.c_str());

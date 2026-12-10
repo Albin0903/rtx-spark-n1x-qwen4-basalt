@@ -3,10 +3,8 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 9950,
     # The server binary and its engine; override to bench another build.
-    [string]$Server = $(if ($env:BASALT_SERVER_DIR) { $env:BASALT_SERVER_DIR } else { 'C:/AI/tools/basalt-qwen4-n1x' }),
-    [string]$Model = $(if ($env:BASALT_MODEL_PATH) { $env:BASALT_MODEL_PATH } else { 'C:/AI/models/qwen4-basalt-072/Qwen4-35B-A3B-NVFP4.basalt' }),
-    [string]$Python = $(if ($env:BASALT_PYTHON) { $env:BASALT_PYTHON } else { 'C:/AI/tools/basalt-sdk/venv/Scripts/python.exe' }),
-    [string]$CudaRoot = $(if ($env:BASALT_CUDA_ROOT) { $env:BASALT_CUDA_ROOT } else { 'C:/AI/tools/basalt-sdk/cuda' }),
+    [string]$Server = 'C:/AI/tools/basalt-qwen4-n1x',
+    [string]$Model = 'C:/AI/models/qwen4-basalt-072/Qwen4-35B-A3B-NVFP4.basalt',
     [ValidateRange(8192, 262144)]
     [int]$Context = 131072,
     # Measured on 5 December 2026: 16 slots with -RamReserveMiB 4096 give 223-229 tok/s
@@ -57,6 +55,8 @@ param(
     # Release virtual commit charge of unused mmap/VRAM arenas on Windows when supported (PR #1614).
     [switch]$ReleaseVramCommit = $true,
     # Optional experimental Basalt flags (comma-separated NAME=VALUE, e.g. 'gdn_fold=1,tile_min=9').
+    # Default on promoted v0.7.3-n1x (05f3039c04): 'gdn_fold=1' for multi-slot text serving without --vision
+    # (bit-exact 0/1110 diff, +11..18% C=2, +6.6% C=4, 90.9 MiB VRAM). Pass -Exp '' to disable.
     [string]$Exp,
     # Optional runtime FP32 Layer-39 Q/V Pi-LoRA adapter binary (e.g. C:/AI/models/qwen4-pi-lora/pilora_l39.bin).
     [string]$PiLora,
@@ -92,12 +92,16 @@ param(
     [switch]$NoCapture,
     [switch]$AllowLowCommit,
     [switch]$Vision,
+    [switch]$VisionFp8,
+    # Pin host CUDA submission thread to Windows ARM64 P-cores (verified bit-exact, -1.9%..-6.1% median TTFT across C=1..16).
+    [switch]$PinPCores = $true,
+    [switch]$RefusalGuard,
     [ValidateSet('off', 'auto', 'ban-cjk')]
     [string]$ScriptFilter = 'off'
 )
 
 $ErrorActionPreference = 'Stop'
-$python = $Python
+$python = 'C:/AI/tools/basalt-sdk/venv/Scripts/python.exe'
 $engine = Join-Path $Server 'bin/basalt.exe'
 
 # A named profile sets the slot count and overrides -MaxRunning. Explicit -Model, -Context,
@@ -115,23 +119,21 @@ if ($Profile -eq 'fast-decode') {
 if ($Profile -eq 'precision') {
     $MaxRunning = 4
     if (-not $PSBoundParameters.ContainsKey('Kv'))    { $Kv = 'fp16' }
-    if (-not $PSBoundParameters.ContainsKey('Model')) {
-        $Model = if ($env:BASALT_MXFP8_MODEL) { $env:BASALT_MXFP8_MODEL } else { 'C:/AI/models/qwen4-basalt-072/Qwen4-35B-A3B-MXFP8.basalt' }
-    }
+    if (-not $PSBoundParameters.ContainsKey('Model')) { $Model = 'C:/AI/models/qwen4-basalt-072/Qwen4-35B-A3B-MXFP8.basalt' }
     if (-not $PSBoundParameters.ContainsKey('PleIo')) { $PleIo = 'direct' }
     if (-not $PSBoundParameters.ContainsKey('ConversationCacheMiB')) { $ConversationCacheMiB = 4096 }
     if (-not $PSBoundParameters.ContainsKey('ConversationCacheSlots')) { $ConversationCacheSlots = 4 }
 }
 foreach ($file in @($python, $engine, $Model)) {
-    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required file not found: $file" }
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Fichier indisponible : $file" }
 }
 if ($PiLora) {
-    if (!(Test-Path -LiteralPath $PiLora -PathType Leaf)) { throw "Pi-LoRA adapter file not found: $PiLora" }
+    if (!(Test-Path -LiteralPath $PiLora -PathType Leaf)) { throw "Adaptateur Pi-LoRA indisponible : $PiLora" }
 }
 
 # The CUDA runtime DLLs live outside the build; the engine loads them itself.
-$cuda = Join-Path $CudaRoot 'bin/arm64'
-$cuda2 = Join-Path $CudaRoot 'bin'
+$cuda = 'C:/AI/tools/basalt-sdk/cuda/bin/arm64'
+$cuda2 = 'C:/AI/tools/basalt-sdk/cuda/bin'
 $env:PATH = "$cuda;$cuda2;$env:PATH"
 
 # The failure mode of the 4 December campaign: a second engine resident eats the Windows
@@ -142,7 +144,7 @@ $commitFreeGiB = $os.FreeVirtualMemory / 1MB
 $visibleGiB = $os.TotalVisibleMemorySize / 1MB
 Write-Host ("commit {0:N1} GiB free of {1:N1} GiB, {2:N1} GiB of RAM visible" -f $commitFreeGiB, $commitLimitGiB, $visibleGiB)
 if ($commitFreeGiB -lt 30 -and !$AllowLowCommit) {
-    throw ("Only {0:N1} GiB of free Windows commit charge: stop any other resident GPU engine or pass -AllowLowCommit" -f $commitFreeGiB)
+    throw ("seulement {0:N1} GiB de commit libre : arrêter l'autre moteur (llama.cpp) ou passer -AllowLowCommit" -f $commitFreeGiB)
 }
 
 $engineArgs = @(
@@ -158,7 +160,7 @@ $engineArgs = @(
 )
 if ($PrefillChunk -gt 0) { $engineArgs += @('--prefill', "$PrefillChunk") }
 $helpText = $null
-if ($EmbeddingGpu -or $ReleaseVramCommit -or $GpuWait -or $PleIo -or $PiLora -or $Vision -or ($ScriptFilter -ne 'off') -or ($PromptCache -ge 0) -or ($ConversationCacheMiB -gt 0) -or ($ConversationCacheDiskMiB -gt 0) -or ($RelaxedDrafting -gt 0.0) -or $PSBoundParameters.ContainsKey('CheckpointPoolMiB')) {
+if ($EmbeddingGpu -or $ReleaseVramCommit -or $GpuWait -or $PleIo -or $PiLora -or $Vision -or $PinPCores -or $VisionFp8 -or ($ScriptFilter -ne 'off') -or ($PromptCache -ge 0) -or ($ConversationCacheMiB -gt 0) -or ($ConversationCacheDiskMiB -gt 0) -or ($RelaxedDrafting -gt 0.0) -or $PSBoundParameters.ContainsKey('CheckpointPoolMiB')) {
     $helpText = & {
         $ErrorActionPreference = 'Continue'
         $PSNativeCommandUseErrorActionPreference = $false
@@ -174,9 +176,9 @@ function Get-EngineOption {
     )
     $pattern = '(?m)^\s*{0}(?=\s|[,=]|$)' -f [regex]::Escape($Name)
     if ($helpText -cmatch $pattern) { return @($Name) + @($Values) }
-    $message = "Option $Name is not supported by $engine"
-    if ($Required) { throw "$message : the requested setting is unavailable." }
-    Write-Warning "$message : default setting skipped."
+    $message = "Option $Name absente de $engine"
+    if ($Required) { throw "$message : le réglage demandé n'est pas pris en charge." }
+    Write-Warning "$message : le réglage par défaut n'est pas appliqué."
     return @()
 }
 if ($GpuWait) {
@@ -192,6 +194,13 @@ if ($PleIo) {
     } elseif ($PSBoundParameters.ContainsKey('PleIo')) {
         $engineArgs += @('--ple-io', $resolvedPleIo)
     }
+}
+if (-not $PSBoundParameters.ContainsKey('Exp') -and -not $PSBoundParameters.ContainsKey('Server')) {
+    $defaultExp = @('qsa_rg_v2=1', 'gdn_decay_clamp=1', 'prompt_end_ckpt=1')
+    if ($MaxRunning -gt 1 -and $Spec -gt 0 -and -not $Vision -and ($Drafter -in @('dflash2', 'mtp')) -and ($Kv -in @('int8', 'fp16', 'k8v5', 'nvfp4', 'q4_0'))) {
+        $defaultExp = @('gdn_fold=1') + $defaultExp
+    }
+    $Exp = $defaultExp -join ','
 }
 if ($Exp) { $engineArgs += @('--exp', $Exp) }
 if ($PiLora) { $engineArgs += Get-EngineOption '--pilora' @($PiLora) -Required }
@@ -210,7 +219,7 @@ if ($PSBoundParameters.ContainsKey('CheckpointPoolMiB')) {
     if ($helpText -cmatch '(?<!\S)--checkpoint-pool-mib(?=\s|[,=]|$)') {
         $engineArgs += @('--checkpoint-pool-mib', "$CheckpointPoolMiB")
     } else {
-        Write-Warning "Option --checkpoint-pool-mib is not supported by ${engine}: ignored."
+        Write-Warning "Option --checkpoint-pool-mib absente de $engine : ignoree."
     }
 }
 if ($ConversationCacheMiB -gt 0 -and $helpText -cmatch '(?<!\S)--conversation-cache-mib(?=\s|[,=]|$)') {
@@ -231,11 +240,17 @@ if ($EmbeddingGpu) {
     if ($helpText -cmatch '(?<!\S)--embedding-gpu(?=\s|[,=]|$)') {
         $engineArgs += '--embedding-gpu'
     } else {
-        Write-Warning "Option --embedding-gpu is not supported by ${engine}: ignored."
+        Write-Warning "Option --embedding-gpu absente de $engine (specifique Emerald qwen35) : ignoree."
     }
 }
 if ($ReleaseVramCommit) {
     $engineArgs += Get-EngineOption '--release-vram-commit' -Required:($PSBoundParameters.ContainsKey('ReleaseVramCommit'))
+}
+if ($PinPCores) {
+    $engineArgs += Get-EngineOption '--pin-pcores' -Required:($PSBoundParameters.ContainsKey('PinPCores'))
+}
+if ($VisionFp8) {
+    $engineArgs += Get-EngineOption '--vision-fp8' -Required
 }
 $reasoningBudgetDisplay = if ($ReasoningBudgetTokens -lt 0) {
     'auto'
@@ -252,15 +267,16 @@ if ($ScriptFilter -ne 'off') {
     if ($helpText -cmatch '(?<!\S)--script-filter(?=\s|[,=]|$)') {
         $engineArgs += @('--script-filter', $ScriptFilter)
     } else {
-        Write-Warning "Option --script-filter is not supported by ${engine}: ignored."
+        Write-Warning "Option --script-filter absente de $engine : ignoree."
     }
 }
 
 $serverArgs = @('-m', 'serve.server', '--model', $Model, '--engine-bin', $engine,
                 '--host', '127.0.0.1', '--port', "$Port") + $engineArgs
+if ($RefusalGuard) { $serverArgs += '--refusal-guard' }
 
-Write-Host ("starting basalt {0} on :{1} ctx={2} kv={3} drafter={4} spec={5} max-running={6} ram-reserve={7}MiB prefill={8} ple={9} pcache={10} conv-cache={11}MiB disk-cache={12}MiB rbudget={13} relaxed={14} vision={15} profile={16}" -f `
-    $Server, $Port, $Context, $Kv, $Drafter, $Spec, $MaxRunning, $RamReserveMiB, $PrefillChunk, $(if ($resolvedPleIo) { $resolvedPleIo } else { $PleIo }), $PromptCache, $ConversationCacheMiB, $ConversationCacheDiskMiB, $reasoningBudgetDisplay, $RelaxedDrafting, $(if ($Vision) { 'on' } else { 'off' }), $(if ($Profile) { $Profile } else { 'custom' }))
+Write-Host ("starting basalt {0} on :{1} ctx={2} kv={3} drafter={4} spec={5} max-running={6} ram-reserve={7}MiB prefill={8} ple={9} pcache={10} conv-cache={11}MiB disk-cache={12}MiB rbudget={13} relaxed={14} vision={15} exp={16} profile={17}" -f `
+    $Server, $Port, $Context, $Kv, $Drafter, $Spec, $MaxRunning, $RamReserveMiB, $PrefillChunk, $(if ($resolvedPleIo) { $resolvedPleIo } else { $PleIo }), $PromptCache, $ConversationCacheMiB, $ConversationCacheDiskMiB, $reasoningBudgetDisplay, $RelaxedDrafting, $(if ($Vision) { 'on' } else { 'off' }), $(if ($Exp) { $Exp } else { 'none' }), $(if ($Profile) { $Profile } else { 'custom' }))
 $env:PYTHONPATH = "$Server;$Server/tools;$env:PYTHONPATH"
 Push-Location $Server
 try {

@@ -1,207 +1,140 @@
-# Qwen4 + Basalt on RTX Spark N1X (Windows ARM64)
+# Qwen4-35B-A3B on RTX Spark N1X — a measured Windows ARM64 recipe
 
-Reproducible launch, validation, and measurement helpers for the Basalt
-`v0.7.3-n1x` N1X configuration (supersedes `v0.7.2-opt`). No model weights,
-adapters, runtime logs, or machine-specific records are included.
+Basalt on an NVIDIA GB10 inside a **Windows 11 ARM64** laptop: the launch script,
+the validation tools, and the numbers we measured on the way. No model weights,
+adapters or machine logs are shipped here.
 
-## Tested platform
+Everything below was measured on one host, by this repository's scripts. It is a
+recipe for that host, not a promise for another pack, driver or build.
 
-| Component | Configuration |
-|---|---|
-| System | Lenovo RTX Spark N1X, NVIDIA GB10, 48 SMs, compute capability `sm_121` |
-| OS | Windows 11 ARM64, build `28000.3365` |
-| Driver / CUDA | NVIDIA driver `621.47`; CUDA Toolkit `13.5.37` |
-| Visible system memory | 64 GiB |
-| Engine | Basalt `v0.7.3-n1x` local build, branch `n1x/v073-rd`, source base `05f3039c04`; the embedded version string still reports `0.7.2` / `914ad9eb78-dirty` |
-| Local binary SHA-256 | `2624561689818b18df86a3d0cfb4f503336342409d44fe862bc52b25dac0391e` |
-| Primary model artifact | Qwen4-35B-A3B, NVFP4 pack (7/12 release pack) |
-| Report measurement / collection dates | 2026-12-09 / 2026-12-09 |
+## Headline numbers (2026-12-10, engine build `601c0a7455`)
 
-These are reported local results for this Windows ARM64 system. DGX Spark
-results on Linux ARM64 are a separate platform and do not establish RTX Spark
-Windows support or performance.
-
-## v0.7.3-n1x spot check (2026-12-09)
-
-Counters read from `/metrics` of one running instance on this host
-(`--kv int8 --max-context 131072 --drafter dflash2 --spec 8 --ple-io ram
---exp gdn_fold=1 --max-running 4 --release-vram-commit
---conversation-cache-mib 16384`) after 12 requests:
-
-- 212,368 prompt tokens submitted, 179,154 of them (84.4%) served from the
-  prefix cache, 96% on the largest single prompt;
-- 12,811 generated tokens for 108 s of engine time;
-- decode median 132.1 tok/s, max 165.6 tok/s;
-- one 30,884-token prompt produced 9,259 tokens in 64 s at 145.9 tok/s with a
-  0.54 s first-token latency.
-
-One host, one session, no repeat protocol: this is a build sanity check, not a
-comparable score.
-
-## Upstream status (2026-12-09)
-
-- **PR #1985** (open): proposes retiring the `windows-11-arm` CI job and
-  archiving the Windows ARM64 path; the `30ab1c03` port itself stays. We
-  answered with the N1X evidence in `#issuecomment-7555576971`.
-- **PR #2085** (open, ready for review): replaces the copy in
-  `dense_tc_parity.cpp` with `cudaMemcpyAsync`. The `0xff` mismatch
-  (`512 OK / 1024 zero / 1536 zero / 2048 OK`) reproduces through a raw
-  `cudaMemcpy` and disappears with `cudaMemcpyAsync` (`5/5 PASS`), which puts
-  the fault in the test harness rather than in `native_mmvq.cu`.
-- Local-only work not yet proposed upstream: `gdn_fold`, `w8a8_vhead`,
-  `dense_sk`, `moe_tile`, `qsa_prompt_union`, `qsa_topk_part`, and the
-  No-Loan prefill tiling.
-
-## Four operating profiles
-
-The profile defaults below are launch settings. The score columns are from
-explicitly identified campaign runs; they are not promises for another host,
-pack, driver, or software revision.
-
-| Profile | Launch configuration | Measured task and result |
+| What | Protocol | Result |
 |---|---|---|
-| `agents` | NVFP4, DFlash2, `--spec 8`, KV INT8, 16 slots, 131K context, PLE in RAM | Decode prompts: 136.4 conversation / 301.8 structured / 102.3 prose tok/s; prefill 7,337 tok/s at 16K and 7,069 tok/s at 32K; 14/14 HTTP contracts |
-| `fast-decode` | NVFP4, MTP drafter, KV INT8, 4 slots, 131K context | Same decode fixtures: 146.0 / 304.8 / 117.7 tok/s; greedy outputs were bit-exact against the reference |
-| `long` | NVFP4, KV NVFP4, 4 slots, 262,144 context | Long-context retrieval: 197,429 input tokens and 12/12 key-recall checks; prefill 7,584 tok/s at 32K, 7,363 at 64K, and 7,111 at 128K |
-| `precision` | MXFP8 pack; the reported fast variant used MTP, KV INT8, and PLE in RAM | Decode fixtures: 117.9 / 218.7 / 105.4 tok/s; prefill 5,192 tok/s at 16K; 5/6 Pi/Hermes harness scenarios passed |
+| Decode, cold | `basalt-bench --community`, engine defaults | **121** conversation / **294** structured (93.9 % draft accept) / **90.5** prose tok/s |
+| Prefill, cold | same run | **5 475** tok/s at 16K, **6 125** tok/s at 64K |
+| Serving, 16 slots | `-Profile agents`, `T=0`, warm | C=1 **134** tok/s (TTFT 0.83 s) · C=4 **259** (1.42 s) · C=8 **368** (1.95 s) · C=16 **568** tok/s (2.70 s) |
+| Prefix cache | `prompt_end_ckpt=1` | **2 106 / 2 107** tokens reused (99.95 %) on a repeat prompt |
+| Long context | 64K needles | **6/6** keys recovered, TTFT 9.4–9.5 s |
+| Correctness | 14 OpenAI contracts · 3 greedy prompts | **14/14** · **3/3 byte-identical** |
 
-The decode columns are conversation / structured / prose. The precision
-figures are for the explicit `-Kv int8 -PleIo ram -Drafter mtp` variant, not
-the default precision profile. The campaign also tested the optional runtime
-Pi-LoRA overlay: 124.2 / 300.4 / 104.3 tok/s and 18/18 schedule assertions.
+Full tables, per-run detail and the method: [`docs/results-2026-12-10.md`](docs/results-2026-12-10.md).
 
-## Long-context agentic validation (54 tasks, 0 / 64K / 114K)
+## What this build changed
 
-All three variants were also tested on a deterministic multi-file coding suite
-(6 tickets × 3 prompt depths: `0`, `65,536`, and `114,688` tokens = 18 tasks per
-variant, `T=0`, `reasoning_effort=low`, `max_tokens=4096`, 131K context,
-`--ple-io ram`, `KV int8`, DFlash2):
+The launcher turns on the four settings that showed no regression. The rest stay
+opt-in, because each one costs something somewhere.
 
-| Variant (`Basalt v0.7.2-opt`) | Score (`0 / 64K / 114K`) | Loops / Err | Real decode (Prometheus) | DFlash2 accept | Median 1st-turn (`0 / 64K / 114K`) |
-|---|---|---:|---:|---:|---|
-| **`nvfp4-base`** | `6/6` · `6/6` · `6/6` (**18/18**) | `0 / 0` | **218.0 tok/s** | 77.5% | `0.68 s` / `10.68 s` / `18.69 s` |
-| **`nvfp4-pilora`** (FP32 L39) | `6/6` · `6/6` · `6/6` (**18/18**) | `0 / 0` | **208.4 tok/s** (−4.4%) | 76.5% | `0.67 s` / `0.82 s*` / `18.66 s` |
-| **`mxfp8-pleram`** (54.0 GiB) | `6/6` · `6/6` · `6/6` (**18/18**) | `0 / 0` | **169.0 tok/s** | **78.5%** | `0.78 s` / `13.34 s` / `23.15 s` |
+| Flag | Effect measured here | Default in launcher |
+|---|---|---|
+| `--exp qsa_rg_v2=1` | prefill 16K: 5 292 → **5 434** tok/s (+2.7 %) | on |
+| `--exp gdn_decay_clamp=1` | GDN decay clamped to `[-88, 0]`, bit-exact | on |
+| `--exp prompt_end_ckpt=1` | conversation cache hit at prompt end, TTFT −1.9 % to −6.1 % with the bundle | on |
+| `--pin-pcores` | ARM64 P-core affinity, bit-exact | on (`-PinPCores`) |
+| `--exp df2_overlap=1` | +4.8 % at C=4 warm, **−4.2 %** at C=1 | opt-in |
+| `--exp df2_conf_min=X` | draft-confidence gate, greedy only | opt-in |
+| `--refusal-guard` | blocks a silent refusal on tool calls | opt-in |
+| `--vision-fp8` | halves ViT weight VRAM, +12–16 % encode latency | opt-in |
 
-*\*At 64K on `nvfp4-pilora`, Basalt's disk conversation cache restored 392,533
-shared-prefix tokens in 0.267 s; cold 114K first-turn latency is identical
-(18.66 s vs 18.69 s). On the separate `hermes-schedule` task, raising
-`--max-output-tokens` from 2048 to 4096 with `--ple-io ram` eliminated the
-initial MXFP8 timeout (127.9 s, 0 length stops, 0 tool errors).*
+## Reproduce
 
-## The “95 tok/s ceiling” is not a hardware limit
+**1. Build** — an ARM64 Visual Studio Developer PowerShell, MSVC, CMake 3.24+,
+Ninja, CUDA 13.5:
 
-Treat a single community number near 95 tok/s as one workload result, not a
-device ceiling. Throughput changes with the prompt/task, model pack,
-quantization, drafter, PLE placement, warm/cold state, concurrency, and
-measurement method.
+```powershell
+$env:BASALT_SOURCE_DIR = 'C:/AI/tools/basalt-v075-source'
+$env:CUDA_PATH = 'C:/AI/tools/basalt-sdk/cuda'
+./scripts/build_basalt_win_arm64.ps1
+```
 
-For a reproducible public comparison, first use Basalt's strict cold
-`--community` preset without extra runtime overrides. On this N1X the measured
-weighted decode result was **205.1 tok/s** (130.7 conversation, 285.6
-structured, 93.6 prose), with 5,577 tok/s at 16K and 6,040 tok/s at 65K
-prefill. The reference DGX Spark Linux result was 181.5 weighted tok/s, but is
-not the same platform. The daily `agents` profile is a different, explicitly
-optimized run (`--ple-io ram` and DFlash2), reaching 301.8 structured tok/s;
-do not compare that number as if it were the strict community preset.
-
-Suggested comparison procedure:
-
-1. Record the exact Basalt commit, model pack and SHA-256, CUDA/driver, OS,
-   profile, context, KV type, PLE mode, concurrency, and cold/warm state.
-2. Run the same documented preset and task mix on each system. Keep
-   `--community` results separate from custom overrides.
-3. Report conversation, structured, and prose rates individually as well as
-   the weighted aggregate. Record prefill as a separate task.
-4. Repeat measurements and retain the output outside this public source tree.
-
-## Setup and usage
-
-Prerequisites: a Basalt checkout built for Windows ARM64, an ARM64 Python
-environment containing the Basalt `serve` package, CUDA 13.5 runtime DLLs,
-and locally acquired model/adapter files. These scripts do not install
-dependencies, download weights, or start automatically except for the
-explicit launch script.
-
-The launcher defaults to generic `C:/AI/...` paths. Override them with
-parameters or environment variables:
+**2. Launch** — `agents` is the daily profile (16 slots, 131K context, NVFP4,
+DFlash2, PLE in RAM):
 
 ```powershell
 $env:BASALT_SERVER_DIR = 'C:/AI/tools/basalt-qwen4-n1x'
 $env:BASALT_MODEL_PATH = 'C:/AI/models/qwen4-basalt-072/Qwen4-35B-A3B-NVFP4.basalt'
 $env:BASALT_PYTHON = 'C:/AI/tools/basalt-sdk/venv/Scripts/python.exe'
-$env:BASALT_CUDA_ROOT = 'C:/AI/tools/basalt-sdk/cuda'
 ./scripts/start_qwen4_basalt_local.ps1 -Profile agents
-./scripts/start_qwen4_basalt_local.ps1 -Profile fast-decode
-./scripts/start_qwen4_basalt_local.ps1 -Profile long
-./scripts/start_qwen4_basalt_local.ps1 -Profile precision
 ```
 
-Set `BASALT_MXFP8_MODEL` to override the precision profile's model path.
-`-PiLora` accepts a locally generated adapter binary. The default listener is
-loopback-only (`127.0.0.1:9950`).
+Other profiles: `-Profile fast-decode` (MTP drafter, 4 slots), `-Profile long`
+(262 144 context, NVFP4 KV), `-Profile precision` (MXFP8 pack). The listener is
+loopback-only, `127.0.0.1:9950`.
 
-Validate a running server or collect an HTTP benchmark explicitly:
+**3. Verify the server** — HTTP only, no GPU work of their own:
 
 ```powershell
 python scripts/check_qwen4_basalt_contracts.py --out C:/AI/results/contracts.json
-python scripts/bench_qwen4_basalt_http.py --mode concurrency --clients 1 4 8 `
+python scripts/bench_qwen4_basalt_http.py --mode concurrency --clients 1 4 8 16 `
   --out C:/AI/results/concurrency.json
 ```
 
-Both tools only make HTTP requests to the configured endpoint. Do not run
-them while another GPU workload owns the device.
-
-## Pi-LoRA conversion
-
-`scripts/convert_pilora_to_basalt.py` converts the public
-`AtomicChat/Qwen4-35B-A3B-Pi-LoRA` adapter files into the Basalt layer-39
-binary format. The input adapter is FP32 and targets the layer-39
-`q_proj`/`v_proj` projections. The output is a model artifact and is ignored
-by Git; do not add adapter weights to this repository.
+**4. Reproduce the cold row** — the strict `--community` preset, one fresh engine
+process per measurement:
 
 ```powershell
-python scripts/convert_pilora_to_basalt.py `
-  --input-dir C:/AI/models/qwen4-pi-lora `
-  --output C:/AI/models/qwen4-pi-lora/pilora_l39.bin
+& 'C:/AI/tools/basalt-qwen4-n1x/bin/basalt-bench.exe' `
+  --model C:/AI/models/qwen4-basalt-072/Qwen4-35B-A3B-NVFP4.basalt `
+  --community --submitter YOUR_NAME --power-label 140 `
+  --community-dir C:/AI/results/community
 ```
 
-The converter uses only Python's standard library. It validates adapter
-metadata, tensor names, shapes, FP32 dtype, and byte ranges before writing the
-Basalt header followed by tensors in the exact `Aq, Bq, Av, Bv` order.
+`--power-label` is required on an integrated GPU: the GB10 has no power limit of
+its own, and the row records the system's instead. On this laptop the row used to
+fail before that — see the next section.
 
-## Reproducible Windows ARM64 build
+## Fixed here: the `--community` row on an integrated GPU
 
-Use an **ARM64 Visual Studio Developer PowerShell** with MSVC, CMake 3.24+,
-Ninja, and CUDA Toolkit 13.5 available. The script refuses a non-ARM64 Visual
-Studio target or a CUDA compiler other than 13.5.
+On Windows the GB10 reports its PCI bus as `000F:01:00.0` while NVML stores the
+same card as `0000000F:01:00.0`; `nvmlDeviceGetHandleByPciBusId_v2` refuses the
+short form, so every sub-test ran and the final JSON write died with
+`NVML could not read the GPU at 000F:01:00.0`. NVML also reports the card's
+memory as the host's (65 536 MiB here), so the row classified it as discrete and
+then refused `--power-label`.
 
-```powershell
-$env:BASALT_SOURCE_DIR = 'C:/AI/tools/basalt-v072-source'
-$env:CUDA_PATH = 'C:/AI/tools/basalt-sdk/cuda'
-./scripts/build_basalt_win_arm64.ps1
-```
+[`patches/bench-nvml-single-gpu.patch`](patches/bench-nvml-single-gpu.patch)
+fixes `src/program/bench_main.cpp`: it normalises the PCI domain to eight hex
+digits, falls back to the only GPU NVML enumerates (never an NPU), and treats a
+card as integrated when its memory is the machine's and it has no power limit.
 
-It configures `Release`, Ninja, `BASALT_MODELS=all`, testing enabled, and
-`CMAKE_CUDA_ARCHITECTURES=121`, then builds. The script does not launch the
-engine or run GPU tests.
+Verified on this host with the patched `basalt-bench.exe`: the same `--community`
+run that used to end in that error now exits `0` and writes
+`runs/qwen4-35b-a3b/<id>.json`.
 
-## Attribution and scope
+## Platform
 
-- **Basalt**: this configuration and its launch/runtime interface are based
-  on [`jesdga95/basalt`](https://github.com/jesdga95/basalt), version 0.7.2.
-- **`bonellisystems`**: selected lossless GB10 kernel ideas were ported and
-  validated for this N1X configuration; see
-  [`bonellisystems/Qwen4-35B-A3B-1x-DGX-Spark`](https://github.com/bonellisystems/Qwen4-35B-A3B-1x-DGX-Spark).
-- **`Blackwellboy`**: the opt-in `df_fp4` and `tile_min` experimental flags
-  were adapted from
-  [`Blackwellboy/qwen4-be-spark`](https://github.com/Blackwellboy/qwen4-be-spark).
-- **`AtomicChat`**: the optional adapter is from
-  [`AtomicChat/Qwen4-35B-A3B-Pi-LoRA`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Pi-LoRA).
-  No adapter weights are redistributed here.
+| Component | Configuration |
+|---|---|
+| System | Lenovo RTX Spark N1X, NVIDIA GB10, 48 SMs, `sm_121`, 64 GiB unified |
+| OS | Windows 11 ARM64 |
+| Driver / CUDA | 621.47 / CUDA Toolkit 13.5.37 |
+| Engine | Basalt `n1x/v075-radar-opt`, build `601c0a7455` |
+| Primary model | Qwen4-35B-A3B, NVFP4 pack, KV `int8`, DFlash2 `--spec 8` |
 
-The measured static-fusion delta RMS was `2.385e-5`, below the effective
-`dense_i8` quantization step in the tested pack; no INT8 codes changed in that
-test. The runtime FP32 hook therefore applies the layer-39 Q/V update without
-merging it into the quantized weights. These are campaign-specific findings,
-not universal claims about other LoRAs or packs.
+DGX Spark results on Linux ARM64 are a different platform and do not establish
+RTX Spark Windows performance.
+
+## Upstream
+
+- **PR #1985** (open) proposes retiring the `windows-11-arm` CI job; the port
+  itself stays. Answered with the N1X evidence in `#issuecomment-7555576971`.
+- **PR #2085** (open, ready for review) replaces a copy in
+  `dense_tc_parity.cpp` with `cudaMemcpyAsync`; the `0xff` mismatch reproduces
+  through a raw `cudaMemcpy` and disappears with the async copy, which puts the
+  fault in the harness, not in `native_mmvq.cu`.
+- The flags above are local (`n1x/...` branches) until they are proposed.
+
+## Attribution
+
+- [**`jesdga95/basalt`**](https://github.com/jesdga95/basalt) — the engine and its
+  launch interface.
+- [**`bonellisystems/Qwen4-35B-A3B-1x-DGX-Spark`**](https://github.com/bonellisystems/Qwen4-35B-A3B-1x-DGX-Spark)
+  — lossless GB10 kernel ideas, ported and validated here for N1X.
+- [**`Blackwellboy/qwen4-be-spark`**](https://github.com/Blackwellboy/qwen4-be-spark)
+  — the opt-in `df_fp4` and `tile_min` experiments.
+- [**`AtomicChat/Qwen4-35B-A3B-Pi-LoRA`**](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Pi-LoRA)
+  — the optional adapter converted by `scripts/convert_pilora_to_basalt.py`; no
+  adapter weights are redistributed.
+
+Measurements are reported as they were taken. Where a number comes from someone
+else, the row says so; where a result is Linux, it is not presented as Windows.

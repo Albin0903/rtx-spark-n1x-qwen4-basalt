@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 import urllib.error
@@ -121,10 +120,8 @@ def record(checks: list, name: str, passed: bool, detail: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base-url", default=os.environ.get("BASALT_BASE_URL", "http://127.0.0.1:9950"))
-    ap.add_argument("--model", default=os.environ.get("BASALT_MODEL_NAME", "qwen4-35b-a3b"))
-    ap.add_argument("--reference-file", default=os.environ.get("BASALT_CONTRACT_REFERENCE_FILE", "C:/AI/README.md"),
-                    help="generic absolute path used to exercise the read_file tool call")
+    ap.add_argument("--base-url", default="http://127.0.0.1:9950")
+    ap.add_argument("--model", default="qwen4-35b-a3b")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument("--engine-label", default="unlabelled")
@@ -175,7 +172,7 @@ def main() -> int:
 
     # 4. Tool calling: automatic then forced. Arguments must be valid JSON and name a real path.
     r = chat(args.base_url, args, [
-        {"role": "user", "content": f"Read the file {args.reference_file} and tell me its title."}],
+        {"role": "user", "content": "Read the file C:/Users/albin/vie/rtx-spark/README.md and tell me its title."}],
         tools=TOOLS, tool_choice="auto")
     calls = r.get("tool_calls") or []
     first = calls[0] if calls else {}

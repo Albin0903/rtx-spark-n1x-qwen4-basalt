@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import sys
 import threading
@@ -430,9 +429,9 @@ MODES = {
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base-url", default=os.environ.get("BASALT_BASE_URL", "http://127.0.0.1:9950"))
+    ap.add_argument("--base-url", default="http://127.0.0.1:8080")
     ap.add_argument("--mode", choices=sorted(MODES), required=True)
-    ap.add_argument("--model", default=os.environ.get("BASALT_MODEL_NAME", "qwen4-35b-a3b"))
+    ap.add_argument("--model", default="qwen4-35b-a3b")
     ap.add_argument("--clients", type=int, nargs="+", default=[1])
     ap.add_argument("--depths", type=int, nargs="+", default=[16384, 65536])
     ap.add_argument("--max-tokens", type=int, default=192)
